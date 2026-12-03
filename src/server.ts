@@ -6,6 +6,7 @@ import {
 } from '@angular/ssr/node';
 import express from 'express';
 import { createServer } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { OrderStatus } from './app/core/orders/order.model';
@@ -14,8 +15,22 @@ import * as db from './db';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
+const allowedHosts = [
+  'localhost',
+  '127.0.0.1',
+  '::1',
+  ...Object.values(networkInterfaces())
+    .flatMap((interfaces) => interfaces ?? [])
+    .filter((address) => address.family === 'IPv4' && !address.internal)
+    .map((address) => address.address),
+  ...(process.env['NG_ALLOWED_HOSTS'] ?? '')
+    .split(',')
+    .map((host) => host.trim())
+    .filter(Boolean),
+];
+
 const app = express();
-const angularApp = new AngularNodeAppEngine();
+const angularApp = new AngularNodeAppEngine({ allowedHosts });
 const webSocketServer = new WebSocketServer({ noServer: true });
 const socketRoles = new WeakMap<WebSocket, UserRole>();
 const validRoles = new Set<UserRole>(['cajero', 'cocina', 'gerente', 'host', 'mesero']);
@@ -118,10 +133,23 @@ app.use((req, res, next) => {
  * The server listens on the port defined by the `PORT` environment variable, or defaults to 4000.
  */
 if (isMainModule(import.meta.url) || process.env['pm_id']) {
-  const port = process.env['PORT'] || 4000;
+  const port = Number(process.env['PORT'] ?? 4000);
+  const host = process.env['HOST'] || '0.0.0.0';
   const server = createServer(app);
   webSocketServer.on('connection', (webSocket) => {
-    void db.cargarSnapshot().then((data) => webSocket.send(JSON.stringify({ type: 'snapshot', data })));
+    void db.cargarSnapshot()
+      .then((data) => {
+        if (webSocket.readyState === WebSocket.OPEN) {
+          webSocket.send(JSON.stringify({ type: 'snapshot', data }));
+        }
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        console.error(`No se pudo cargar el estado inicial de WebSocket: ${detail}`);
+        if (webSocket.readyState === WebSocket.OPEN) {
+          webSocket.close(1011, 'No se pudo cargar el estado inicial');
+        }
+      });
     webSocket.on('message', (rawMessage) => {
       const role = socketRoles.get(webSocket);
       if (role) void procesarMensaje(webSocket, role, rawMessage.toString());
@@ -150,8 +178,15 @@ if (isMainModule(import.meta.url) || process.env['pm_id']) {
     });
   });
 
-  server.listen(port, () => {
-    console.log(`Node Express server listening on http://localhost:${port}`);
+  server.listen(port, host, () => {
+    console.log(`Servidor escuchando en ${host}:${port}`);
+    const addresses = Object.values(networkInterfaces())
+      .flatMap((interfaces) => interfaces ?? [])
+      .filter((address) => address.family === 'IPv4' && !address.internal)
+      .map((address) => address.address);
+    for (const address of addresses) {
+      console.log(`Acceso LAN: http://${address}:${port}`);
+    }
   });
 }
 
